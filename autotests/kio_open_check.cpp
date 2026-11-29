@@ -193,7 +193,8 @@ private:
                     {QStringLiteral("FileId"), 124},
                     {QStringLiteral("FileName"), QStringLiteral("notes")},
                     {QStringLiteral("FileType"), QStringLiteral("txt")},
-                    {QStringLiteral("Size"), 1},
+                    // 120 KiB floored; the mock body is 123456 bytes.
+                    {QStringLiteral("Size"), 120},
                     {QStringLiteral("MediaType"), QStringLiteral("Document")},
                 },
             };
@@ -394,6 +395,7 @@ private Q_SLOTS:
     void readAtEof();
     void writeOpenFails();
     void statAdvertisesStreamingTarget();
+    void statReportsExactSizeForFlooredListing();
     void listAdvertisesStreamingTarget();
     void publicAccountUsesDefaultReadOnlyRouting();
     void fullGetStillWorks();
@@ -557,6 +559,29 @@ void KioOpenTest::statAdvertisesStreamingTarget()
     job->deleteLater();
 }
 
+void KioOpenTest::statReportsExactSizeForFlooredListing()
+{
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+
+    KIO::filesize_t size = 0;
+    KIO::StatJob *job = KIO::stat(QUrl(QStringLiteral("chomikuj://user/notes.txt")));
+    job->setSide(KIO::StatJob::SourceSide);
+    QObject::connect(job, &KIO::StatJob::result, &loop, [&](KJob *finished) {
+        if (!finished->error()) {
+            size = job->statResult().numberValue(KIO::UDSEntry::UDS_SIZE, 0);
+        }
+        loop.quit();
+    });
+    timer.start(s_timeoutMs);
+    loop.exec();
+    QVERIFY2(job->error() == 0, qPrintable(job->errorString()));
+    QCOMPARE(size, static_cast<KIO::filesize_t>(m_mock->content().size()));
+    job->deleteLater();
+}
+
 void KioOpenTest::listAdvertisesStreamingTarget()
 {
     QEventLoop loop;
@@ -566,6 +591,7 @@ void KioOpenTest::listAdvertisesStreamingTarget()
 
     bool sawVideoTarget = false;
     bool sawTextTarget = false;
+    KIO::filesize_t notesSize = 0;
     KIO::ListJob *job = KIO::listDir(QUrl(QStringLiteral("chomikuj://user/")));
     QObject::connect(job, &KIO::ListJob::entries, &loop,
                      [&](KIO::Job *, const KIO::UDSEntryList &entries) {
@@ -577,6 +603,7 @@ void KioOpenTest::listAdvertisesStreamingTarget()
             }
             if (name == QLatin1String("notes.txt")) {
                 sawTextTarget = !target.isEmpty();
+                notesSize = entry.numberValue(KIO::UDSEntry::UDS_SIZE, 0);
             }
         }
     });
@@ -588,6 +615,9 @@ void KioOpenTest::listAdvertisesStreamingTarget()
     QVERIFY2(job->error() == 0, qPrintable(job->errorString()));
     QVERIFY(sawVideoTarget);
     QVERIFY(!sawTextTarget);
+    // The listing must never advertise fewer bytes than the real body; a
+    // short size makes kio-fuse stop reading before the final bytes.
+    QVERIFY(notesSize >= static_cast<KIO::filesize_t>(m_mock->content().size()));
     job->deleteLater();
 }
 

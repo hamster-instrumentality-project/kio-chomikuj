@@ -260,8 +260,10 @@ environment variables `CHOMIKUJ_STREAMING_PLAYER` and
 - A kio-fuse mount is only seekable for protocols that advertise `opening`.
   Without kio-fuse, `mpv chomikuj://...` is not possible; use the helper or a
   `chomikujstream` mount.
-- Exact sizes are probed with `Range: bytes=0-0`.  Listing sizes remain
-  floored kilobytes, as reported by the API.
+- Exact sizes are probed with `Range: bytes=0-0`.  Directory listings round
+  the API's floored kilobyte value up by one kilobyte so kio-fuse never sizes
+  a cached file below its real length; `stat()` and `get()` replace that upper
+  bound with the exact size.
 
 ## Testing
 
@@ -318,8 +320,10 @@ than hidden:
 
 - **No timestamps.** Folders and files have no modification/creation time.
   Date columns stay empty.
-- **Kilobyte-granularity sizes.** Listings report `Size` in floored kilobytes.
-  `get()` reports the exact size from `Content-Length` when downloading.
+- **Kilobyte-granularity sizes.** The API reports `Size` in floored kilobytes.
+  Listings expose a rounded-up upper bound so small files are not truncated by
+  kio-fuse; `stat()` and `get()` report the exact size from a Range probe or
+  `Content-Length`.
 - **No overwrite on upload.** Uploading an existing name creates
   `name(1).ext`. When KIO passes the `Overwrite` flag, the worker uploads the
   replacement under a temporary name, deletes the old file only after the

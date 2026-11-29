@@ -118,6 +118,18 @@ bool isVideoEntry(const Entry &entry, const QString &mimeType)
     return mimeType.startsWith(QLatin1String("video/"));
 }
 
+// Chomikuj reports sizes floored to whole kilobytes.  Directory listings are
+// the first thing kio-fuse sees, and it sizes its cached file from UDS_SIZE
+// before KIO::get() reports the exact Content-Length.  Reporting the floored
+// value there makes small files look up to 1023 bytes shorter than they are,
+// so media readers can stop before the last bytes and fail to decode.  Round
+// listings up to a safe upper bound; stat()/get() replace it with the exact
+// size.
+qint64 listingSizeUpperBound(qint64 flooredSize)
+{
+    return qMax<qint64>(0, flooredSize) + 1024;
+}
+
 void writeConfigString(const char *key, const QString &value)
 {
     KConfigGroup group(KSharedConfig::openConfig(QStringLiteral("chomikujrc")),
@@ -188,6 +200,7 @@ private:
     QString downloadUrlFor(qint64 fileId, bool forceRefresh = false);
     bool shouldUseStreamingTarget(const Entry &entry, const QString &mimeType) const;
     bool isStreamingProtocol() const;
+    void applyExactSize(Entry &entry);
     void resetOpenState();
     void clearReadAhead();
 
@@ -290,6 +303,40 @@ void ChomikujWorker::setHost(const QString &host, quint16 port, const QString &u
 bool ChomikujWorker::isStreamingProtocol() const
 {
     return m_protocolName == QLatin1String("chomikujstream");
+}
+
+void ChomikujWorker::applyExactSize(Entry &entry)
+{
+    if (entry.isDir || entry.id <= 0) {
+        return;
+    }
+
+    const auto cached = m_sizeCache.constFind(entry.id);
+    if (cached != m_sizeCache.cend()) {
+        entry.sizeBytes = cached.value();
+        return;
+    }
+
+    try {
+        const QString url = downloadUrlFor(entry.id);
+        RangeReader reader(client().transport(), client().userAgent(), url,
+                           qMax<qint64>(0, entry.sizeBytes));
+        reader.probeExactSize(
+            [&] {
+                return downloadUrlFor(entry.id, true);
+            },
+            [&] {
+                return wasKilled();
+            });
+        if (reader.sizeKnown()) {
+            entry.sizeBytes = reader.size();
+            m_sizeCache.insert(entry.id, entry.sizeBytes);
+            m_urlCache.insert(entry.id,
+                              CachedUrl{reader.url(), QDateTime::currentMSecsSinceEpoch()});
+        }
+    } catch (const Error &) {
+        // Keep the approximate listing size.  get()/open() will probe again.
+    }
 }
 
 void ChomikujWorker::resetOpenState()
@@ -653,7 +700,11 @@ KIO::WorkerResult ChomikujWorker::listDir(const QUrl &url)
             return m_fileSystem->list(pathOf(url));
         });
         for (const Entry &entry : entries) {
-            listEntry(udsEntry(entry, childUrl(url, entry.name)));
+            Entry display = entry;
+            if (!display.isDir) {
+                display.sizeBytes = listingSizeUpperBound(display.sizeBytes);
+            }
+            listEntry(udsEntry(display, childUrl(url, display.name)));
         }
         listEntry(dotEntry());
         return KIO::WorkerResult::pass();
@@ -667,9 +718,10 @@ KIO::WorkerResult ChomikujWorker::listDir(const QUrl &url)
 KIO::WorkerResult ChomikujWorker::stat(const QUrl &url)
 {
     try {
-        const Entry entry = withAuthRetry([&] {
+        Entry entry = withAuthRetry([&] {
             return m_fileSystem->stat(pathOf(url));
         });
+        applyExactSize(entry);
         statEntry(udsEntry(entry, url));
         return KIO::WorkerResult::pass();
     } catch (const Error &error) {
@@ -698,13 +750,14 @@ KIO::WorkerResult ChomikujWorker::mimetype(const QUrl &url)
 KIO::WorkerResult ChomikujWorker::get(const QUrl &url)
 {
     try {
-        const Entry entry = withAuthRetry([&] {
+        Entry entry = withAuthRetry([&] {
             return m_fileSystem->stat(pathOf(url));
         });
         if (entry.isDir) {
             return KIO::WorkerResult::fail(KIO::ERR_IS_DIRECTORY, url.path());
         }
 
+        applyExactSize(entry);
         mimeType(Chomikuj::mimeTypeForName(entry.name));
         totalSize(entry.sizeBytes);
 
