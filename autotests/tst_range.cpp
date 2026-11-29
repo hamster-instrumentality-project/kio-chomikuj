@@ -61,6 +61,7 @@ private Q_SLOTS:
     void readRetriesServerError();
     void readCancellation();
     void transportCompletesAtContentLength();
+    void transportKeepsCompletedConnectionOpen();
     void transportTimeoutAfterHeadersIsAnError();
     void transportShortBodyIsAnError();
 };
@@ -418,6 +419,55 @@ void RangeTest::transportCompletesAtContentLength()
     QCOMPARE(data, QByteArray("hello"));
     QVERIFY2(elapsed < 1500,
              qPrintable(QStringLiteral("waited %1 ms for the connection to close").arg(elapsed)));
+}
+
+void RangeTest::transportKeepsCompletedConnectionOpen()
+{
+    // Declared before the server so it outlives sockets destroyed with it.
+    bool disconnected = false;
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+                if (!socket->readAll().contains("\r\n\r\n")) {
+                    return;
+                }
+                socket->write("HTTP/1.1 200 OK\r\n"
+                              "Connection: keep-alive\r\n"
+                              "Content-Length: 5\r\n"
+                              "\r\n"
+                              "hello");
+                socket->flush();
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, [&] {
+                disconnected = true;
+            });
+        }
+    });
+
+    Chomikuj::QtHttpTransport transport;
+    Chomikuj::HttpRequest request;
+    request.method = QByteArrayLiteral("GET");
+    request.url = QUrl(QStringLiteral("http://127.0.0.1:%1/file").arg(server.serverPort()));
+    request.timeoutMs = 10000;
+
+    QByteArray data;
+    const HttpResponse response = transport.sendStreaming(
+        request,
+        [&](const QByteArray &chunk) {
+            data += chunk;
+            return true;
+        },
+        nullptr);
+
+    QCOMPARE(response.status, 200);
+    QCOMPARE(data, QByteArray("hello"));
+
+    // Let the server observe a client-side disconnect, if any.
+    QTest::qWait(100);
+    QVERIFY2(!disconnected,
+             "a response completed at Content-Length must not abort its connection");
 }
 
 void RangeTest::transportTimeoutAfterHeadersIsAnError()

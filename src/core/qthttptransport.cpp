@@ -16,6 +16,11 @@ namespace Chomikuj
 namespace
 {
 
+// Give Qt a chance to finish a response normally once Content-Length has been
+// received.  Some CDN nodes delay END_STREAM for much longer; after this grace
+// period the reply is aborted so the KIO job does not stall.
+constexpr int s_completionGraceMs = 250;
+
 QNetworkRequest makeRequest(const HttpRequest &request, bool streaming)
 {
     QNetworkRequest networkRequest(request.url);
@@ -156,6 +161,12 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
     };
 
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+        if (completedByLength) {
+            // The declared body is complete.  Ignore anything the broken
+            // peer might send beyond Content-Length.
+            reply->readAll();
+            return;
+        }
         const QByteArray data = reply->readAll();
         if (data.isEmpty()) {
             return;
@@ -178,14 +189,13 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
             const qint64 total = length.isEmpty() ? -1 : length.toLongLong();
             onProgress(received, total);
         }
-        // Some Chomikuj CDN nodes keep the HTTP/2 stream open long after the
-        // advertised Content-Length has been delivered.  Waiting for
-        // QNetworkReply::finished in that case turns a finished tiny download
-        // into a 15-40 second stall.  The response body is complete once we
-        // have received Content-Length bytes.
+        // The response body is complete once Content-Length bytes have been
+        // received.  Leave the reply alone for a short grace period so Qt can
+        // finish it normally and reuse the connection; only abort if the peer
+        // keeps the stream open after that.
         if (expectedLength >= 0 && received >= expectedLength) {
             completedByLength = true;
-            reply->abort();
+            loop.quit();
             return;
         }
         restartTimer();
@@ -193,7 +203,21 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
 
     restartTimer();
     loop.exec();
+    timer.stop();
     cancelTimer.stop();
+
+    if (completedByLength && !reply->isFinished()) {
+        QEventLoop graceLoop;
+        QTimer graceTimer;
+        graceTimer.setSingleShot(true);
+        QObject::connect(reply, &QNetworkReply::finished, &graceLoop, &QEventLoop::quit);
+        QObject::connect(&graceTimer, &QTimer::timeout, &graceLoop, &QEventLoop::quit);
+        graceTimer.start(s_completionGraceMs);
+        graceLoop.exec();
+        if (!reply->isFinished()) {
+            reply->abort();
+        }
+    }
 
     const QByteArray body = reply->readAll();
     if (!body.isEmpty() && !abortedByCallback && !completedByLength) {
