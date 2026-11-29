@@ -200,6 +200,16 @@ bool reconcile(ChomikujClient &client,
 
 } // namespace
 
+QString uploadTooLargeMessage(qint64 size)
+{
+    return QStringLiteral(
+               "Chomikuj cannot upload files larger than %1 bytes (2 GiB - 1); "
+               "this file is %2 bytes. The server rejects upload offsets at or "
+               "above 2 GiB, so split the file into smaller parts.")
+        .arg(MaxUploadSize)
+        .arg(size);
+}
+
 QString crc32Hex(const QString &path)
 {
     QFile file(path);
@@ -247,6 +257,14 @@ void uploadFile(ChomikujClient &client,
 
     QFileInfo info(localPath);
     const qint64 size = info.size();
+
+    // Reject impossible uploads before hashing the file or touching the
+    // server.  Retrying at the 2 GiB boundary can never succeed and leaves a
+    // stale resume offset behind.
+    if (size > MaxUploadSize) {
+        throw Error(KIO::ERR_WORKER_DEFINED, uploadTooLargeMessage(size));
+    }
+
     const QString crc = crc32Hex(localPath);
 
     UploadSlot slot = client.negotiateUpload(remoteName, size, folderId, crc);

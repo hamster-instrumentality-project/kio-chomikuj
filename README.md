@@ -344,6 +344,13 @@ than hidden:
   ambiguous chunk failures, and treats a fully sent final chunk as submitted
   while the server finalizes it. A new KIO `put` operation still reads the
   source stream from the beginning.
+- **Uploads are capped at 2 GiB.** The upload backend parses `File-Range` as
+  signed 32-bit integers and returns HTTP 500 for every chunk whose start or
+  end is `>= 2^31`. With the protocol's fixed 512 KiB chunks the boundary is
+  reached after exactly 4096 chunks, so a file larger than 2,147,483,647
+  bytes can never be completed. The worker rejects such files locally with a
+  clear error instead of retrying at the boundary; split larger files into
+  parts below 2 GiB.
 - **Public accounts are read-only.** `chomikuj://otheruser/` works for public
   trees, but write operations are refused locally before any API call.
 - **Folder passwords** are supported through the standard KIO password dialog.

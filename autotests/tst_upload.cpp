@@ -119,6 +119,7 @@ private Q_SLOTS:
     void lastDataChunkTimeoutAfterBodySent();
     void filenameEscaping();
     void cancel();
+    void oversizedFileFailsFast();
 };
 
 void UploadTest::initTestCase()
@@ -346,6 +347,32 @@ void UploadTest::cancel()
         QFAIL("expected cancellation");
     } catch (const Chomikuj::Error &error) {
         QCOMPARE(error.kioCode(), static_cast<int>(KIO::ERR_USER_CANCELED));
+    }
+}
+
+void UploadTest::oversizedFileFailsFast()
+{
+    QTemporaryFile file;
+    QVERIFY(file.open());
+    QVERIFY(file.resize(Chomikuj::MaxUploadSize + 1));
+
+    UploadFixture fixture;
+    fixture.size = Chomikuj::MaxUploadSize + 1;
+    const int before = fixture.fake->requests.size();
+    try {
+        fixture.client->uploadFile(file.fileName(), 5, QStringLiteral("too-big.bin"),
+                                   nullptr, [] { return false; });
+        QFAIL("expected an oversized upload to be rejected");
+    } catch (const Chomikuj::Error &error) {
+        QCOMPARE(error.kioCode(), static_cast<int>(KIO::ERR_WORKER_DEFINED));
+        QVERIFY(error.message().contains(QStringLiteral("2 GiB")));
+    }
+
+    // The guard must fire before hashing, negotiating or sending a chunk.
+    QCOMPARE(fixture.fake->requests.size(), before);
+    for (const auto &request : fixture.fake->requests) {
+        QVERIFY(request.url.path() != QLatin1String("/api/v3/files/upload/partialUpload"));
+        QVERIFY(request.url.host() != QLatin1String("upload.test"));
     }
 }
 

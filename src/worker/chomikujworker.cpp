@@ -9,6 +9,7 @@
 #include "core/chomikujtypes.h"
 #include "core/qthttptransport.h"
 #include "core/rangereader.h"
+#include "core/uploader.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -975,6 +976,12 @@ KIO::WorkerResult ChomikujWorker::put(const QUrl &url, int permissions, KIO::Job
         qint64 received = 0;
         bool sourceSizeKnown = false;
         const qint64 sourceSize = metaData(QStringLiteral("sourceSize")).toLongLong(&sourceSizeKnown);
+        // Do not spool gigabytes to a temporary file just to fail in the
+        // uploader's 2 GiB guard afterwards.
+        if (sourceSizeKnown && sourceSize > Chomikuj::MaxUploadSize) {
+            return KIO::WorkerResult::fail(KIO::ERR_WORKER_DEFINED,
+                                           Chomikuj::uploadTooLargeMessage(sourceSize));
+        }
         totalSize(sourceSizeKnown ? sourceSize : 0);
         for (;;) {
             QByteArray buffer;
