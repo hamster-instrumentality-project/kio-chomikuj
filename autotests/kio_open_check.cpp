@@ -395,7 +395,7 @@ private Q_SLOTS:
     void readAtEof();
     void writeOpenFails();
     void statAdvertisesStreamingTarget();
-    void statReportsExactSizeForFlooredListing();
+    void statReportsSafeSizeForFlooredListing();
     void listAdvertisesStreamingTarget();
     void publicAccountUsesDefaultReadOnlyRouting();
     void fullGetStillWorks();
@@ -559,7 +559,7 @@ void KioOpenTest::statAdvertisesStreamingTarget()
     job->deleteLater();
 }
 
-void KioOpenTest::statReportsExactSizeForFlooredListing()
+void KioOpenTest::statReportsSafeSizeForFlooredListing()
 {
     QEventLoop loop;
     QTimer timer;
@@ -578,7 +578,9 @@ void KioOpenTest::statReportsExactSizeForFlooredListing()
     timer.start(s_timeoutMs);
     loop.exec();
     QVERIFY2(job->error() == 0, qPrintable(job->errorString()));
-    QCOMPARE(size, static_cast<KIO::filesize_t>(m_mock->content().size()));
+    // The API value is floored (120 KiB); the worker must not expose that
+    // value as the file size before it has learned the exact size.
+    QVERIFY(size >= static_cast<KIO::filesize_t>(m_mock->content().size()));
     job->deleteLater();
 }
 

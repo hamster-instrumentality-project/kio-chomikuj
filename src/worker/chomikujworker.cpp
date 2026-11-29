@@ -200,7 +200,7 @@ private:
     QString downloadUrlFor(qint64 fileId, bool forceRefresh = false);
     bool shouldUseStreamingTarget(const Entry &entry, const QString &mimeType) const;
     bool isStreamingProtocol() const;
-    void applyExactSize(Entry &entry);
+    qint64 displaySize(const Entry &entry) const;
     void resetOpenState();
     void clearReadAhead();
 
@@ -305,38 +305,20 @@ bool ChomikujWorker::isStreamingProtocol() const
     return m_protocolName == QLatin1String("chomikujstream");
 }
 
-void ChomikujWorker::applyExactSize(Entry &entry)
+qint64 ChomikujWorker::displaySize(const Entry &entry) const
 {
-    if (entry.isDir || entry.id <= 0) {
-        return;
+    if (entry.isDir) {
+        return 0;
     }
 
+    // Once a download or FileJob open has learned the exact size, use it.
+    // Before that, report a safe upper bound instead of the API's floored
+    // value so kio-fuse cannot size a cached file below its real length.
     const auto cached = m_sizeCache.constFind(entry.id);
     if (cached != m_sizeCache.cend()) {
-        entry.sizeBytes = cached.value();
-        return;
+        return cached.value();
     }
-
-    try {
-        const QString url = downloadUrlFor(entry.id);
-        RangeReader reader(client().transport(), client().userAgent(), url,
-                           qMax<qint64>(0, entry.sizeBytes));
-        reader.probeExactSize(
-            [&] {
-                return downloadUrlFor(entry.id, true);
-            },
-            [&] {
-                return wasKilled();
-            });
-        if (reader.sizeKnown()) {
-            entry.sizeBytes = reader.size();
-            m_sizeCache.insert(entry.id, entry.sizeBytes);
-            m_urlCache.insert(entry.id,
-                              CachedUrl{reader.url(), QDateTime::currentMSecsSinceEpoch()});
-        }
-    } catch (const Error &) {
-        // Keep the approximate listing size.  get()/open() will probe again.
-    }
+    return listingSizeUpperBound(entry.sizeBytes);
 }
 
 void ChomikujWorker::resetOpenState()
@@ -701,9 +683,7 @@ KIO::WorkerResult ChomikujWorker::listDir(const QUrl &url)
         });
         for (const Entry &entry : entries) {
             Entry display = entry;
-            if (!display.isDir) {
-                display.sizeBytes = listingSizeUpperBound(display.sizeBytes);
-            }
+            display.sizeBytes = displaySize(display);
             listEntry(udsEntry(display, childUrl(url, display.name)));
         }
         listEntry(dotEntry());
@@ -721,7 +701,7 @@ KIO::WorkerResult ChomikujWorker::stat(const QUrl &url)
         Entry entry = withAuthRetry([&] {
             return m_fileSystem->stat(pathOf(url));
         });
-        applyExactSize(entry);
+        entry.sizeBytes = displaySize(entry);
         statEntry(udsEntry(entry, url));
         return KIO::WorkerResult::pass();
     } catch (const Error &error) {
@@ -750,16 +730,15 @@ KIO::WorkerResult ChomikujWorker::mimetype(const QUrl &url)
 KIO::WorkerResult ChomikujWorker::get(const QUrl &url)
 {
     try {
-        Entry entry = withAuthRetry([&] {
+        const Entry entry = withAuthRetry([&] {
             return m_fileSystem->stat(pathOf(url));
         });
         if (entry.isDir) {
             return KIO::WorkerResult::fail(KIO::ERR_IS_DIRECTORY, url.path());
         }
 
-        applyExactSize(entry);
         mimeType(Chomikuj::mimeTypeForName(entry.name));
-        totalSize(entry.sizeBytes);
+        totalSize(displaySize(entry));
 
         QString rangeStart = metaData(QStringLiteral("range-start"));
         if (rangeStart.isEmpty()) {
@@ -790,6 +769,7 @@ KIO::WorkerResult ChomikujWorker::get(const QUrl &url)
                 [&](qint64 current, qint64 total) {
                     if (total >= 0) {
                         totalSize(total);
+                        m_sizeCache.insert(entry.id, total);
                     }
                     if (current >= 0) {
                         processedSize(current);
@@ -800,6 +780,7 @@ KIO::WorkerResult ChomikujWorker::get(const QUrl &url)
                 },
                 resumeOffset);
         });
+        m_sizeCache.insert(entry.id, processed);
         data(QByteArray());
         return KIO::WorkerResult::pass();
     } catch (const Error &error) {
