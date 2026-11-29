@@ -62,6 +62,7 @@ private Q_SLOTS:
     void readCancellation();
     void transportCompletesAtContentLength();
     void transportTimeoutAfterHeadersIsAnError();
+    void transportShortBodyIsAnError();
 };
 
 void RangeTest::probe200Length()
@@ -457,6 +458,47 @@ void RangeTest::transportTimeoutAfterHeadersIsAnError()
 
     QCOMPARE(data, QByteArray("hello"));
     QVERIFY2(response.isNetworkError(), "a timeout after the headers must be an error");
+    QVERIFY(!response.errorString.isEmpty());
+}
+
+void RangeTest::transportShortBodyIsAnError()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+                if (!socket->readAll().contains("\r\n\r\n")) {
+                    return;
+                }
+                socket->write("HTTP/1.1 200 OK\r\n"
+                              "Content-Length: 10\r\n"
+                              "\r\n"
+                              "hello");
+                socket->disconnectFromHost();
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+
+    Chomikuj::QtHttpTransport transport;
+    Chomikuj::HttpRequest request;
+    request.method = QByteArrayLiteral("GET");
+    request.url = QUrl(QStringLiteral("http://127.0.0.1:%1/file").arg(server.serverPort()));
+    request.timeoutMs = 10000;
+
+    QByteArray data;
+    const HttpResponse response = transport.sendStreaming(
+        request,
+        [&](const QByteArray &chunk) {
+            data += chunk;
+            return true;
+        },
+        nullptr);
+
+    QCOMPARE(data, QByteArray("hello"));
+    QVERIFY2(response.isNetworkError(),
+             "a body shorter than Content-Length must not look successful");
     QVERIFY(!response.errorString.isEmpty());
 }
 

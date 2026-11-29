@@ -780,6 +780,15 @@ KIO::WorkerResult ChomikujWorker::get(const QUrl &url)
                 },
                 resumeOffset);
         });
+        // The listing size is floored, so the real file can never be smaller
+        // than entry.sizeBytes.  This catches a broken Content-Length that
+        // made the transport stop early.
+        if (processed < entry.sizeBytes) {
+            return KIO::WorkerResult::fail(
+                KIO::ERR_CANNOT_READ,
+                i18n("“%1” was truncated: received %2 of at least %3 bytes",
+                     entry.name, processed, entry.sizeBytes));
+        }
         m_sizeCache.insert(entry.id, processed);
         data(QByteArray());
         return KIO::WorkerResult::pass();

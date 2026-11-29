@@ -208,6 +208,14 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
         }
     }
 
+    if (expectedLength < 0) {
+        bool ok = false;
+        const qint64 parsed = reply->rawHeader("Content-Length").toLongLong(&ok);
+        if (ok && parsed >= 0) {
+            expectedLength = parsed;
+        }
+    }
+
     QString errorString;
     if (cancelledByUser) {
         errorString = QStringLiteral("cancelled");
@@ -218,6 +226,16 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
     } else if (reply->error() != QNetworkReply::NoError
                && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 0) {
         errorString = reply->errorString();
+    } else if (expectedLength >= 0 && received < expectedLength) {
+        // The connection ended before the advertised body length.  Do not
+        // report a truncated response as a successful download.
+        if (reply->error() != QNetworkReply::NoError && !reply->errorString().isEmpty()) {
+            errorString = reply->errorString();
+        } else {
+            errorString = QStringLiteral("incomplete response: received %1 of %2 bytes")
+                              .arg(received)
+                              .arg(expectedLength);
+        }
     }
 
     HttpResponse response = responseFromReply(reply, {}, errorString);
