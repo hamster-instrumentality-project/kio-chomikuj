@@ -39,7 +39,10 @@ struct HttpResponse
     QByteArray header(const QByteArray &name) const;
     bool isNetworkError() const
     {
-        return status == 0;
+        // A timeout or connection failure after the response headers were
+        // parsed still leaves a non-zero status behind.  Treat it as a
+        // transport failure rather than as a complete response.
+        return status == 0 || !errorString.isEmpty();
     }
 };
 

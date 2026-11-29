@@ -128,6 +128,8 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
     bool timedOut = false;
     bool abortedByCallback = false;
     bool cancelledByUser = false;
+    bool completedByLength = false;
+    qint64 expectedLength = -1;
     qint64 received = 0;
 
     timer.setSingleShot(true);
@@ -159,6 +161,13 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
             return;
         }
         received += data.size();
+        if (expectedLength < 0) {
+            bool ok = false;
+            const qint64 parsed = reply->rawHeader("Content-Length").toLongLong(&ok);
+            if (ok && parsed >= 0) {
+                expectedLength = parsed;
+            }
+        }
         if (onData && !onData(data)) {
             abortedByCallback = true;
             reply->abort();
@@ -169,6 +178,16 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
             const qint64 total = length.isEmpty() ? -1 : length.toLongLong();
             onProgress(received, total);
         }
+        // Some Chomikuj CDN nodes keep the HTTP/2 stream open long after the
+        // advertised Content-Length has been delivered.  Waiting for
+        // QNetworkReply::finished in that case turns a finished tiny download
+        // into a 15-40 second stall.  The response body is complete once we
+        // have received Content-Length bytes.
+        if (expectedLength >= 0 && received >= expectedLength) {
+            completedByLength = true;
+            reply->abort();
+            return;
+        }
         restartTimer();
     });
 
@@ -177,7 +196,7 @@ HttpResponse QtHttpTransport::sendStreaming(const HttpRequest &request,
     cancelTimer.stop();
 
     const QByteArray body = reply->readAll();
-    if (!body.isEmpty() && !abortedByCallback) {
+    if (!body.isEmpty() && !abortedByCallback && !completedByLength) {
         received += body.size();
         if (onData && !onData(body)) {
             abortedByCallback = true;

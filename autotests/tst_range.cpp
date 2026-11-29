@@ -4,11 +4,16 @@
  */
 
 #include "core/chomikujerror.h"
+#include "core/qthttptransport.h"
 #include "core/rangereader.h"
 #include "faketransport.h"
 
 #include <KIO/Global>
 
+#include <QElapsedTimer>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
 #include <QtTest>
 
 using Chomikuj::HttpResponse;
@@ -55,6 +60,8 @@ private Q_SLOTS:
     void readRefreshesUrl();
     void readRetriesServerError();
     void readCancellation();
+    void transportCompletesAtContentLength();
+    void transportTimeoutAfterHeadersIsAnError();
 };
 
 void RangeTest::probe200Length()
@@ -361,6 +368,96 @@ void RangeTest::readCancellation()
         QCOMPARE(error.kioCode(), static_cast<int>(KIO::ERR_USER_CANCELED));
     }
     QVERIFY(fake.requests.isEmpty());
+}
+
+void RangeTest::transportCompletesAtContentLength()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+                if (!socket->readAll().contains("\r\n\r\n")) {
+                    return;
+                }
+                socket->write("HTTP/1.1 200 OK\r\n"
+                              "Content-Length: 5\r\n"
+                              "\r\n"
+                              "hello");
+                socket->flush();
+                // Chomikuj CDN nodes sometimes keep the stream open long
+                // after the advertised body is complete.  Leave this socket
+                // open so a client that waits for EOF fails the timing check.
+                QTimer::singleShot(3000, socket, &QTcpSocket::disconnectFromHost);
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+
+    Chomikuj::QtHttpTransport transport;
+    Chomikuj::HttpRequest request;
+    request.method = QByteArrayLiteral("GET");
+    request.url = QUrl(QStringLiteral("http://127.0.0.1:%1/file").arg(server.serverPort()));
+    request.timeoutMs = 10000;
+
+    QByteArray data;
+    QElapsedTimer timer;
+    timer.start();
+    const HttpResponse response = transport.sendStreaming(
+        request,
+        [&](const QByteArray &chunk) {
+            data += chunk;
+            return true;
+        },
+        nullptr);
+    const qint64 elapsed = timer.elapsed();
+
+    QCOMPARE(response.status, 200);
+    QVERIFY(response.errorString.isEmpty());
+    QCOMPARE(data, QByteArray("hello"));
+    QVERIFY2(elapsed < 1500,
+             qPrintable(QStringLiteral("waited %1 ms for the connection to close").arg(elapsed)));
+}
+
+void RangeTest::transportTimeoutAfterHeadersIsAnError()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server] {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+                if (!socket->readAll().contains("\r\n\r\n")) {
+                    return;
+                }
+                socket->write("HTTP/1.1 200 OK\r\n"
+                              "Content-Length: 10\r\n"
+                              "\r\n"
+                              "hello");
+                socket->flush();
+                QTimer::singleShot(1000, socket, &QTcpSocket::disconnectFromHost);
+            });
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+
+    Chomikuj::QtHttpTransport transport;
+    Chomikuj::HttpRequest request;
+    request.method = QByteArrayLiteral("GET");
+    request.url = QUrl(QStringLiteral("http://127.0.0.1:%1/file").arg(server.serverPort()));
+    request.timeoutMs = 200;
+
+    QByteArray data;
+    const HttpResponse response = transport.sendStreaming(
+        request,
+        [&](const QByteArray &chunk) {
+            data += chunk;
+            return true;
+        },
+        nullptr);
+
+    QCOMPARE(data, QByteArray("hello"));
+    QVERIFY2(response.isNetworkError(), "a timeout after the headers must be an error");
+    QVERIFY(!response.errorString.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(RangeTest)
